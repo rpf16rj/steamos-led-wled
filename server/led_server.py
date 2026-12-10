@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import json
 import urllib.request
 
 # ══════════════════════════════════════════════════════════════════
@@ -112,6 +113,10 @@ def load_config(path):
         "audio_color_low": "0,255,0",
         "audio_color_high": "255,0,0",
         "audio_solid_color": "0,174,239",
+        "sleep_glow": "true",
+        "sleep_color": "255,90,0",
+        "sleep_brightness": "60",
+        "kyty_white": "true",
     }
     cfg = configparser.ConfigParser()
     cfg.read_dict({"steamos-led-wled": defaults})
@@ -138,6 +143,10 @@ def load_config(path):
         "audio_color_low": parse_color(cfg.get(section, "audio_color_low")),
         "audio_color_high": parse_color(cfg.get(section, "audio_color_high")),
         "audio_solid_color": parse_color(cfg.get(section, "audio_solid_color")),
+        "sleep_glow": cfg.getboolean(section, "sleep_glow"),
+        "sleep_color": parse_color(cfg.get(section, "sleep_color")),
+        "sleep_brightness": max(1, min(255, cfg.getint(section, "sleep_brightness"))),
+        "kyty_white": cfg.getboolean(section, "kyty_white"),
     }
 
 
@@ -213,6 +222,47 @@ class WLEDHttpControl:
                 time.sleep(0.5)
         print("WLED power on failed after resume", file=sys.stderr)
         return False
+
+    def _json(self, body=None):
+        url = f"{self.base_url}/json/state"
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return json.loads(r.read() or b"{}")
+
+    def rest_glow(self, color, brightness):
+        """PS5-style rest mode: WLED itself breathes a soft color while the host sleeps.
+
+        Leaves UDP realtime mode at once (live=false) and returns the state it replaced,
+        so the wake-up can put WLED's own idle look back."""
+        try:
+            saved = self._json()
+            self._json({
+                "on": True, "bri": brightness, "live": False, "transition": 20,
+                "seg": [{"id": 0, "fx": 2, "sx": 40, "ix": 128,
+                         "col": [list(color), [0, 0, 0], [0, 0, 0]]}],
+            })
+            print(f"WLED: rest glow {color}", file=sys.stderr)
+            return saved
+        except Exception as e:
+            print(f"WLED rest glow failed: {e}", file=sys.stderr)
+            return None
+
+    def restore_state(self, saved, attempts=10):
+        """Put back the state rest_glow replaced (retrying while the network returns)."""
+        if not saved:
+            return
+        seg = [{k: v for k, v in g.items()
+                if k in ("id", "fx", "sx", "ix", "pal", "col", "on", "bri")}
+               for g in saved.get("seg", []) if isinstance(g, dict)]
+        body = {"on": saved.get("on", True), "bri": saved.get("bri", 128), "seg": seg}
+        for _ in range(attempts):
+            try:
+                self._json(body)
+                return
+            except Exception:
+                time.sleep(0.5)
 
     def power_off(self):
         try:
@@ -798,6 +848,55 @@ def anim_suspend(wled, num_leds, duration=1.5):
     anim_shutdown(wled, num_leds, duration)
 
 
+def anim_suspend_to(wled, num_leds, color, bri, duration=1.5):
+    """Sleep animation that ends on the rest-mode color instead of dark: the bar
+    shrinks from the edges like shutdown, then the rest color fades in."""
+    print("Playing suspend animation (rest glow)", file=sys.stderr)
+    anim_shutdown(wled, num_leds, duration)
+    scale = bri / 255.0
+    frames = int(0.8 * ANIM_FPS)
+    for f in range(frames):
+        t = ease_in_out_cubic(f / max(frames - 1, 1))
+        px = tuple(int(c * scale * t) for c in color)
+        wled.send_pixels([px] * num_leds)
+        time.sleep(1.0 / ANIM_FPS)
+
+
+PS5_BLUE = (0, 100, 255)
+PS5_WHITE = (255, 255, 255)
+
+
+def anim_ps5_start(wled, num_leds):
+    """PS5-style game start: the bar lights blue, pulses once, then turns white."""
+    print("Playing PS5 start animation (Kyty)", file=sys.stderr)
+    fps = ANIM_FPS
+    def frame(col, k):
+        wled.send_pixels([tuple(int(c * k) for c in col)] * num_leds)
+        time.sleep(1.0 / fps)
+    for f in range(int(0.6 * fps)):                       # blue fades in
+        frame(PS5_BLUE, ease_out_cubic(f / max(int(0.6 * fps) - 1, 1)))
+    for f in range(int(0.8 * fps)):                       # one soft pulse
+        frame(PS5_BLUE, 1.0 - 0.45 * math.sin(math.pi * f / max(int(0.8 * fps) - 1, 1)))
+    n = int(1.0 * fps)
+    for f in range(n):                                    # blue -> white
+        t = ease_in_out_cubic(f / max(n - 1, 1))
+        col = tuple(int(b + (w - b) * t) for b, w in zip(PS5_BLUE, PS5_WHITE))
+        frame(col, 1.0)
+
+
+def kyty_running():
+    """True while KytyPS5-Native's emulator process runs."""
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open(f"/proc/{pid}/comm") as f:
+                    if f.read().strip() == "kyty_emulator":
+                        return True
+            except OSError:
+                pass
+    return False
+
+
 def anim_resume(wled, num_leds, duration=1.0):
     """Resume animation: quick sweep back on."""
     print("Playing resume animation", file=sys.stderr)
@@ -823,7 +922,8 @@ def anim_resume(wled, num_leds, duration=1.0):
     wled.send_pixels([Steam_BLUE] * num_leds)
 
 
-def start_suspend_monitor(wled, num_leds, wled_http=None):
+def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
+                          glow_color=(255, 90, 0), glow_bri=60):
     """Sleep/wake animations from systemd-logind's PrepareForSleep.
 
     A "delay" inhibitor lock holds the sleep until the animation has played and
@@ -844,6 +944,7 @@ def start_suspend_monitor(wled, num_leds, wled_http=None):
 
         DBusGMainLoop(set_as_default=True)
         lock = {"fd": None}
+        rest = {"saved": None}
 
         def take_lock(manager):
             if lock["fd"] is not None:
@@ -875,14 +976,21 @@ def start_suspend_monitor(wled, num_leds, wled_http=None):
                 if going_sleep:
                     suspended.set()
                     try:
-                        anim_suspend(wled, num_leds)
-                        if wled_http:
-                            wled_http.power_off()
+                        if glow_http:
+                            anim_suspend_to(wled, num_leds, glow_color, glow_bri)
+                            rest["saved"] = glow_http.rest_glow(glow_color, glow_bri)
+                        else:
+                            anim_suspend(wled, num_leds)
+                            if wled_http:
+                                wled_http.power_off()
                     finally:
                         release_lock()
                 else:
                     try:
-                        if wled_http:
+                        if glow_http and rest["saved"] is not None:
+                            glow_http.restore_state(rest["saved"])
+                            rest["saved"] = None
+                        elif wled_http:
                             wled_http.power_on_sync()
                         anim_resume(wled, num_leds)
                     finally:
@@ -995,7 +1103,9 @@ def main():
         overlays_active.append("audio")
 
     # Start suspend/resume monitor
-    start_suspend_monitor(wled, num_output_leds, wled_http)
+    glow_http = WLEDHttpControl(cfg["wled_host"]) if cfg["sleep_glow"] else None
+    start_suspend_monitor(wled, num_output_leds, wled_http, glow_http,
+                          cfg["sleep_color"], cfg["sleep_brightness"])
     overlays_active.append("suspend")
 
     overlays_str = ", ".join(overlays_active) if overlays_active else "none"
@@ -1020,8 +1130,26 @@ def main():
 
     last_reopen = time.time()
 
+    kyty_white = cfg["kyty_white"]
+    kyty_active = False
+    last_kyty_check = 0.0
+    white_pixels = [PS5_WHITE] * num_output_leds
+
     while running:
         if suspended.is_set():
+            time.sleep(POLL_INTERVAL)
+            continue
+        # PS5 look while a Kyty game runs: blue -> white, then white until it closes
+        if kyty_white and time.time() - last_kyty_check >= 1.0:
+            last_kyty_check = time.time()
+            now_running = kyty_running()
+            if now_running and not kyty_active:
+                anim_ps5_start(wled, num_output_leds)
+            elif kyty_active and not now_running:
+                print("Kyty closed: back to Steam's LEDs", file=sys.stderr)
+            kyty_active = now_running
+        if kyty_active:
+            wled.send_pixels(white_pixels)
             time.sleep(POLL_INTERVAL)
             continue
         # Reopen device periodically (not every frame) to get fresh snapshots
