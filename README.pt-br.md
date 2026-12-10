@@ -119,9 +119,9 @@ Prioridade: Notificação > Áudio+Temperatura > Game Mode
 |--------|----------|
 | **Boot** | Sweep do centro para fora em azul Steam, depois pulso |
 | **Shutdown** | Fade das bordas para o centro |
-| **Suspend** | Fade das bordas para o centro, depois o WLED respira um laranja suave enquanto o sistema dorme, como um PS5 em modo de repouso (`sleep_glow`, `sleep_color`, `sleep_brightness`; `sleep_glow = false` apaga) |
-| **Resume** | O estado próprio do WLED volta, depois um sweep rápido do centro para fora |
-| **Jogo no KytyPS5-Native** | Azul, um pulso suave, depois branco, como um PS5 abrindo um jogo; fica branco até o `kyty_emulator` fechar (`kyty_white`) |
+| **Suspend** | Um laranja suave (25 %), já armado no WLED antes, fica estático enquanto o sistema dorme (o fade até ele só aparece enquanto a rede ainda está no ar), como um PS5 em modo de repouso (`sleep_glow`, `sleep_color`, `sleep_brightness`; `sleep_glow = false` apaga) |
+| **Resume** | O laranja some em fade, depois um sweep rápido do centro para fora (ou fade para branco se um jogo de PS5 ainda estiver aberto) |
+| **Jogo no KytyPS5-Native** | Fade para azul, um pulso suave, depois branco, como um PS5 abrindo um jogo; fica branco até o `kyty_emulator` fechar, então some em fade e as cores da Steam voltam em fade (`kyty_white`) |
 
 ## Comandos
 

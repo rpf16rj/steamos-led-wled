@@ -119,9 +119,9 @@ Priority: Notification > Audio+Temperature > Game Mode
 |-------|-----------|
 | **Boot** | Center-out sweep in Steam blue, then pulse |
 | **Shutdown** | Edge-to-center fade out |
-| **Suspend** | Edge-to-center fade, then WLED breathes a soft orange while asleep, like a PS5 in rest mode (`sleep_glow`, `sleep_color`, `sleep_brightness`; `sleep_glow = false` goes dark) |
-| **Resume** | WLED's own state is put back, then a quick center-out sweep |
-| **KytyPS5-Native game** | Blue, one soft pulse, then white, like a PS5 starting a game; stays white until `kyty_emulator` closes (`kyty_white`) |
+| **Suspend** | A soft orange (25 %), armed in WLED ahead of time, stays static while asleep (the fade into it plays only while the network is still up), like a PS5 in rest mode (`sleep_glow`, `sleep_color`, `sleep_brightness`; `sleep_glow = false` goes dark) |
+| **Resume** | The orange fades out, then a quick center-out sweep (or a fade to white if a PS5 game is still running) |
+| **KytyPS5-Native game** | Fades to blue, one soft pulse, then white, like a PS5 starting a game; stays white until `kyty_emulator` closes, then fades out and Steam's colors fade back in (`kyty_white`) |
 
 ## Commands
 

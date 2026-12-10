@@ -114,8 +114,8 @@ def load_config(path):
         "audio_color_high": "255,0,0",
         "audio_solid_color": "0,174,239",
         "sleep_glow": "true",
-        "sleep_color": "255,90,0",
-        "sleep_brightness": "60",
+        "sleep_color": "255,130,30",
+        "sleep_brightness": "64",
         "kyty_white": "true",
     }
     cfg = configparser.ConfigParser()
@@ -173,6 +173,7 @@ class WLEDUdpSender:
           byte 3+n*3: G value for LED n
           byte 4+n*3: B value for LED n
         """
+        self.last = list(pixels)
         packet = bytearray(2 + len(pixels) * 3)
         packet[0] = WLED_DRGB_MODE
         packet[1] = WLED_TIMEOUT_SEC
@@ -183,8 +184,10 @@ class WLEDUdpSender:
             packet[off + 2] = b & 0xFF
         try:
             self.sock.sendto(packet, (self.host, self.port))
+            return True
         except OSError as e:
             print(f"WLED UDP send error: {e}", file=sys.stderr)
+            return False
 
     def close(self):
         self.sock.close()
@@ -231,28 +234,38 @@ class WLEDHttpControl:
         with urllib.request.urlopen(req, timeout=2) as r:
             return json.loads(r.read() or b"{}")
 
-    def rest_glow(self, color, brightness, attempts=8):
-        """PS5-style rest mode: WLED breathes a soft color on its own while the host sleeps.
+    def arm_rest(self, color, brightness, attempts=20):
+        """Arms the rest-mode look ahead of any sleep: segment 0 becomes a static (Solid)
+        color, which WLED shows by itself as soon as the realtime stream stops (its
+        timeout). NetworkManager takes the network down the moment a sleep is requested,
+        so nothing can be sent to WLED then: this runs while the network is up (at start
+        and after each wake-up). While the stream runs it changes nothing visible.
 
-        Sets the segment effect to Breathe in the chosen color and drops realtime (live=false)
-        so the bar shows it at once — not WLED's own fallback effect (often Rainbow) that a
-        realtime timeout would otherwise reveal when the host stops sending. Retries, because
-        the network can be briefly busy as the system goes down. Does NOT save/restore WLED's
-        own effect: the wake-up just resumes the realtime mirror."""
-        body = {
-            "on": True, "bri": brightness, "live": False, "transition": 20,
-            "seg": [{"id": 0, "fx": 2, "sx": 40, "ix": 128,
-                     "col": [list(color), [0, 0, 0], [0, 0, 0]]}],
-        }
+        `brightness` (0-255) is how bright the rest color looks; WLED's master brightness
+        is left alone (it also scales the Steam mirror) and the color is scaled to match.
+        Returns the color as sent (what the bar shows while asleep), or None."""
         for _ in range(attempts):
             try:
-                self._json(body)
-                print(f"WLED: rest glow {color}", file=sys.stderr)
-                return True
+                master = int(self._json().get("bri") or 255)
+                k = min(1.0, brightness / max(master, 1))
+                col = [int(round(c * k)) for c in color]
+                self._json({"seg": [{"id": 0, "fx": 0, "col": [col, [0, 0, 0], [0, 0, 0]]}]})
+                print(f"WLED: rest look armed, {tuple(col)} at master {master}", file=sys.stderr)
+                return tuple(col)
             except Exception:
-                time.sleep(0.4)
-        print("WLED rest glow failed", file=sys.stderr)
-        return False
+                time.sleep(1.0)
+        print("WLED: rest look not armed (no answer)", file=sys.stderr)
+        return None
+
+    def get_bri(self, attempts=1):
+        """WLED's master brightness, or None (retries while the network comes back)."""
+        for i in range(attempts):
+            try:
+                return int(self._json().get("bri"))
+            except Exception:
+                if i + 1 < attempts:
+                    time.sleep(0.5)
+        return None
 
     def power_off(self):
         try:
@@ -838,28 +851,36 @@ def anim_suspend(wled, num_leds, duration=1.5):
     anim_shutdown(wled, num_leds, duration)
 
 
-def anim_suspend_to(wled, num_leds, color, bri, duration=1.5):
-    """Sleep animation that ends on the rest-mode color instead of dark: the bar
-    shrinks from the edges like shutdown, then the rest color fades in."""
-    print("Playing suspend animation (rest glow)", file=sys.stderr)
-    anim_shutdown(wled, num_leds, duration)
-    scale = bri / 255.0
-    frames = int(0.8 * ANIM_FPS)
+def anim_fade(wled, start, end, duration):
+    """Cross-fade between two frames (lists of (r, g, b) of the same length)."""
+    frames = max(int(duration * ANIM_FPS), 2)
     for f in range(frames):
-        t = ease_in_out_cubic(f / max(frames - 1, 1))
-        px = tuple(int(c * scale * t) for c in color)
-        wled.send_pixels([px] * num_leds)
+        t = ease_in_out_cubic(f / (frames - 1))
+        if wled.send_pixels([tuple(int(a + (b - a) * t) for a, b in zip(p, q))
+                             for p, q in zip(start, end)]) is False:
+            return False
         time.sleep(1.0 / ANIM_FPS)
+    return True
 
 
+def anim_glow_out(wled, num_leds, color, duration=1.0):
+    """Wake-up: the rest color fades out before the wake animation."""
+    anim_fade(wled, [tuple(color)] * num_leds, [(0, 0, 0)] * num_leds, duration)
+
+
+MIRROR_FADE_IN = 0.8  # seconds
 PS5_BLUE = (0, 100, 255)
 PS5_WHITE = (255, 255, 255)
 
 
 def anim_ps5_start(wled, num_leds):
-    """PS5-style game start: the bar lights blue, pulses once, then turns white."""
+    """PS5-style game start: what the bar shows fades out, then it lights blue,
+    pulses once and fades to white."""
     print("Playing PS5 start animation (Kyty)", file=sys.stderr)
     fps = ANIM_FPS
+    last = getattr(wled, "last", None)
+    if last and len(last) == num_leds:
+        anim_fade(wled, last, [(0, 0, 0)] * num_leds, 0.5)
     def frame(col, k):
         wled.send_pixels([tuple(int(c * k) for c in col)] * num_leds)
         time.sleep(1.0 / fps)
@@ -913,7 +934,7 @@ def anim_resume(wled, num_leds, duration=1.0):
 
 
 def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
-                          glow_color=(255, 90, 0), glow_bri=60):
+                          glow_color=(255, 130, 30), glow_bri=64):
     """Sleep/wake animations from systemd-logind's PrepareForSleep.
 
     A "delay" inhibitor lock holds the sleep until the animation has played and
@@ -934,6 +955,13 @@ def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
 
         DBusGMainLoop(set_as_default=True)
         lock = {"fd": None}
+        rest = {"color": None}
+
+        def arm():
+            rest["color"] = glow_http.arm_rest(glow_color, glow_bri) or rest["color"]
+
+        if glow_http:
+            threading.Thread(target=arm, daemon=True).start()
 
         def take_lock(manager):
             if lock["fd"] is not None:
@@ -966,11 +994,12 @@ def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
                     suspended.set()
                     try:
                         if glow_http:
-                            # Set the glow first, so even a realtime-timeout fallback is the
-                            # orange breathe (not WLED's own effect), then play the fade.
-                            glow_http.rest_glow(glow_color, glow_bri)
-                            anim_suspend_to(wled, num_leds, glow_color, glow_bri)
-                            glow_http.rest_glow(glow_color, glow_bri)
+                            # The rest look is armed in WLED already; the network is going down
+                            # right now (NetworkManager), so this fade reaches WLED only while it
+                            # lasts. Once the stream stops WLED shows the armed orange by itself.
+                            target = rest["color"] or tuple(int(c * glow_bri / 255) for c in glow_color)
+                            last = getattr(wled, "last", None) or [(0, 0, 0)] * num_leds
+                            anim_fade(wled, last, [target] * num_leds, 1.0)
                         else:
                             anim_suspend(wled, num_leds)
                             if wled_http:
@@ -979,9 +1008,19 @@ def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
                         release_lock()
                 else:
                     try:
+                        kyty = kyty_running()
+                        if glow_http:
+                            # The network needs a moment after the wake-up: wait for WLED, then
+                            # fade the orange out (to white if a PS5 game is still running).
+                            glow_http.get_bri(attempts=20)
+                            target = rest["color"] or tuple(int(c * glow_bri / 255) for c in glow_color)
+                            end = [PS5_WHITE if kyty else (0, 0, 0)] * num_leds
+                            anim_fade(wled, [target] * num_leds, end, 1.0 if not kyty else 1.5)
+                            threading.Thread(target=arm, daemon=True).start()
                         if wled_http:
                             wled_http.power_on_sync()
-                        anim_resume(wled, num_leds)
+                        if not kyty:
+                            anim_resume(wled, num_leds)
                     finally:
                         suspended.clear()
                         take_lock(manager)
@@ -1123,6 +1162,7 @@ def main():
     kyty_active = False
     last_kyty_check = 0.0
     white_pixels = [PS5_WHITE] * num_output_leds
+    fade_in_until = 0.0  # after Kyty: Steam's colors fade back in from black
 
     while running:
         if suspended.is_set():
@@ -1136,6 +1176,8 @@ def main():
                 anim_ps5_start(wled, num_output_leds)
             elif kyty_active and not now_running:
                 print("Kyty closed: back to Steam's LEDs", file=sys.stderr)
+                anim_fade(wled, white_pixels, [(0, 0, 0)] * num_output_leds, 1.0)
+                fade_in_until = time.time() + MIRROR_FADE_IN
             kyty_active = now_running
         if kyty_active:
             wled.send_pixels(white_pixels)
@@ -1193,6 +1235,9 @@ def main():
             else:
                 pixels = extract_pixels(final, num_output_leds)
 
+            if now < fade_in_until:
+                k = ease_in_out_cubic(1.0 - (fade_in_until - now) / MIRROR_FADE_IN)
+                pixels = [tuple(int(c * k) for c in px) for px in pixels]
             wled.send_pixels(pixels)
             last_send = now
 
