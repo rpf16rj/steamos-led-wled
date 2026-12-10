@@ -47,6 +47,8 @@ DEVICE_REOPEN_INTERVAL = 2.0  # reopen device every 2s (not every frame)
 # ══════════════════════════════════════════════════════════════════
 
 running = True
+# Set while the system sleeps: the main loop stops sending so the bar stays dark.
+suspended = threading.Event()
 latest = None
 num_output_leds = 8
 
@@ -199,6 +201,18 @@ class WLEDHttpControl:
             except Exception as e:
                 print(f"WLED power on failed: {e}", file=sys.stderr)
         threading.Thread(target=_do_power_on, daemon=True).start()
+
+    def power_on_sync(self, attempts=10):
+        """Power on and wait for it (after resume the network may need a few seconds)."""
+        for _ in range(attempts):
+            try:
+                urllib.request.urlopen(f"{self.base_url}/win&T=1", timeout=2).read()
+                print("WLED: powered on", file=sys.stderr)
+                return True
+            except Exception:
+                time.sleep(0.5)
+        print("WLED power on failed after resume", file=sys.stderr)
+        return False
 
     def power_off(self):
         try:
@@ -778,23 +792,10 @@ def anim_shutdown(wled, num_leds, duration=1.5):
     wled.send_pixels([(0, 0, 0)] * num_leds)
 
 
-def anim_suspend(wled, num_leds, duration=1.0):
-    """Suspend animation: slow fade out."""
+def anim_suspend(wled, num_leds, duration=1.5):
+    """Sleep animation: the same edges-to-center fade as shutdown, ending dark."""
     print("Playing suspend animation", file=sys.stderr)
-    fps = ANIM_FPS
-    frames = int(duration * fps)
-    for f in range(frames):
-        t = f / max(frames - 1, 1)
-        brightness = 1.0 - ease_in_out_cubic(t)
-        pixels = []
-        for i in range(num_leds):
-            r = int(Steam_BLUE[0] * brightness * 0.3)
-            g = int(Steam_BLUE[1] * brightness * 0.3)
-            b = int(Steam_BLUE[2] * brightness * 0.3)
-            pixels.append((r, g, b))
-        wled.send_pixels(pixels)
-        time.sleep(1.0 / fps)
-    wled.send_pixels([(0, 0, 0)] * num_leds)
+    anim_shutdown(wled, num_leds, duration)
 
 
 def anim_resume(wled, num_leds, duration=1.0):
@@ -818,10 +819,19 @@ def anim_resume(wled, num_leds, duration=1.0):
             pixels.append((r, g, b))
         wled.send_pixels(pixels)
         time.sleep(1.0 / fps)
+    # Hold the full bar until the main loop mirrors Steam again
+    wled.send_pixels([Steam_BLUE] * num_leds)
 
 
-def start_suspend_monitor(wled, num_leds):
-    """Monitor systemd-logind for suspend/resume events via DBus."""
+def start_suspend_monitor(wled, num_leds, wled_http=None):
+    """Sleep/wake animations from systemd-logind's PrepareForSleep.
+
+    A "delay" inhibitor lock holds the sleep until the animation has played and
+    WLED is powered off (logind waits up to InhibitDelayMaxSec, 5 s by default);
+    without it the system could sleep mid-animation with the bar left on. While
+    asleep the main loop sends nothing; on wake WLED is powered on, the wake
+    animation plays and the bar goes back to mirroring Steam.
+    """
     def logind_thread():
         try:
             import dbus
@@ -833,13 +843,54 @@ def start_suspend_monitor(wled, num_leds):
             return
 
         DBusGMainLoop(set_as_default=True)
+        lock = {"fd": None}
+
+        def take_lock(manager):
+            if lock["fd"] is not None:
+                return
+            try:
+                fd = manager.Inhibit("sleep", "steamos-led-wled",
+                                     "LED bar sleep animation", "delay")
+                lock["fd"] = fd.take()
+            except Exception as e:
+                print(f"Sleep inhibitor not available ({e}); animation is best-effort",
+                      file=sys.stderr)
+
+        def release_lock():
+            if lock["fd"] is not None:
+                try:
+                    os.close(lock["fd"])
+                except OSError:
+                    pass
+                lock["fd"] = None
+
         try:
             bus = dbus.SystemBus()
+            manager = dbus.Interface(
+                bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1"),
+                "org.freedesktop.login1.Manager")
+            take_lock(manager)
+
+            def on_prepare_for_sleep(going_sleep):
+                if going_sleep:
+                    suspended.set()
+                    try:
+                        anim_suspend(wled, num_leds)
+                        if wled_http:
+                            wled_http.power_off()
+                    finally:
+                        release_lock()
+                else:
+                    try:
+                        if wled_http:
+                            wled_http.power_on_sync()
+                        anim_resume(wled, num_leds)
+                    finally:
+                        suspended.clear()
+                        take_lock(manager)
+
             bus.add_signal_receiver(
-                lambda going_sleep: (
-                    anim_suspend(wled, num_leds) if going_sleep
-                    else anim_resume(wled, num_leds)
-                ),
+                on_prepare_for_sleep,
                 signal_name="PrepareForSleep",
                 dbus_interface="org.freedesktop.login1.Manager",
                 bus_name="org.freedesktop.login1",
@@ -944,7 +995,7 @@ def main():
         overlays_active.append("audio")
 
     # Start suspend/resume monitor
-    start_suspend_monitor(wled, num_output_leds)
+    start_suspend_monitor(wled, num_output_leds, wled_http)
     overlays_active.append("suspend")
 
     overlays_str = ", ".join(overlays_active) if overlays_active else "none"
@@ -970,6 +1021,9 @@ def main():
     last_reopen = time.time()
 
     while running:
+        if suspended.is_set():
+            time.sleep(POLL_INTERVAL)
+            continue
         # Reopen device periodically (not every frame) to get fresh snapshots
         now = time.time()
         if now - last_reopen >= DEVICE_REOPEN_INTERVAL:
