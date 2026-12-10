@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [1.0.7] - 2026-12-10
+
+### Adicionado
+
+- PS5-style rest glow while asleep and blue-to-white bar for Kyty games
+
 ## [1.0.6] - 2026-12-10
 
 ### Corrigido
