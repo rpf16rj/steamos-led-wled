@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [1.0.6] - 2026-12-10
+
+### Corrigido
+
+- sleep/wake animation turns the bar off while the system sleeps
+
 ## [1.0.5] - 2026-08-28
 
 ### Corrigido
