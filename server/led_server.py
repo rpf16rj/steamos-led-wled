@@ -231,38 +231,28 @@ class WLEDHttpControl:
         with urllib.request.urlopen(req, timeout=2) as r:
             return json.loads(r.read() or b"{}")
 
-    def rest_glow(self, color, brightness):
-        """PS5-style rest mode: WLED itself breathes a soft color while the host sleeps.
+    def rest_glow(self, color, brightness, attempts=8):
+        """PS5-style rest mode: WLED breathes a soft color on its own while the host sleeps.
 
-        Leaves UDP realtime mode at once (live=false) and returns the state it replaced,
-        so the wake-up can put WLED's own idle look back."""
-        try:
-            saved = self._json()
-            self._json({
-                "on": True, "bri": brightness, "live": False, "transition": 20,
-                "seg": [{"id": 0, "fx": 2, "sx": 40, "ix": 128,
-                         "col": [list(color), [0, 0, 0], [0, 0, 0]]}],
-            })
-            print(f"WLED: rest glow {color}", file=sys.stderr)
-            return saved
-        except Exception as e:
-            print(f"WLED rest glow failed: {e}", file=sys.stderr)
-            return None
-
-    def restore_state(self, saved, attempts=10):
-        """Put back the state rest_glow replaced (retrying while the network returns)."""
-        if not saved:
-            return
-        seg = [{k: v for k, v in g.items()
-                if k in ("id", "fx", "sx", "ix", "pal", "col", "on", "bri")}
-               for g in saved.get("seg", []) if isinstance(g, dict)]
-        body = {"on": saved.get("on", True), "bri": saved.get("bri", 128), "seg": seg}
+        Sets the segment effect to Breathe in the chosen color and drops realtime (live=false)
+        so the bar shows it at once — not WLED's own fallback effect (often Rainbow) that a
+        realtime timeout would otherwise reveal when the host stops sending. Retries, because
+        the network can be briefly busy as the system goes down. Does NOT save/restore WLED's
+        own effect: the wake-up just resumes the realtime mirror."""
+        body = {
+            "on": True, "bri": brightness, "live": False, "transition": 20,
+            "seg": [{"id": 0, "fx": 2, "sx": 40, "ix": 128,
+                     "col": [list(color), [0, 0, 0], [0, 0, 0]]}],
+        }
         for _ in range(attempts):
             try:
                 self._json(body)
-                return
+                print(f"WLED: rest glow {color}", file=sys.stderr)
+                return True
             except Exception:
-                time.sleep(0.5)
+                time.sleep(0.4)
+        print("WLED rest glow failed", file=sys.stderr)
+        return False
 
     def power_off(self):
         try:
@@ -944,7 +934,6 @@ def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
 
         DBusGMainLoop(set_as_default=True)
         lock = {"fd": None}
-        rest = {"saved": None}
 
         def take_lock(manager):
             if lock["fd"] is not None:
@@ -977,8 +966,11 @@ def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
                     suspended.set()
                     try:
                         if glow_http:
+                            # Set the glow first, so even a realtime-timeout fallback is the
+                            # orange breathe (not WLED's own effect), then play the fade.
+                            glow_http.rest_glow(glow_color, glow_bri)
                             anim_suspend_to(wled, num_leds, glow_color, glow_bri)
-                            rest["saved"] = glow_http.rest_glow(glow_color, glow_bri)
+                            glow_http.rest_glow(glow_color, glow_bri)
                         else:
                             anim_suspend(wled, num_leds)
                             if wled_http:
@@ -987,10 +979,7 @@ def start_suspend_monitor(wled, num_leds, wled_http=None, glow_http=None,
                         release_lock()
                 else:
                     try:
-                        if glow_http and rest["saved"] is not None:
-                            glow_http.restore_state(rest["saved"])
-                            rest["saved"] = None
-                        elif wled_http:
+                        if wled_http:
                             wled_http.power_on_sync()
                         anim_resume(wled, num_leds)
                     finally:
