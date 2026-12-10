@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 
+## [1.0.8] - 2026-12-10
+
+### Corrigido
+
+- rest glow armed in WLED before the sleep, fades on wake and around Kyty games
+- rest glow shows orange reliably instead of WLED's rainbow fallback
+
 ## [1.0.7] - 2026-12-10
 
 ### Adicionado
